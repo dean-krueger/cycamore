@@ -13,10 +13,64 @@ using cyclus::Material;
 
 namespace cycamore {
 
-namespace {
+namespace enrichment_detail {
 constexpr cyclus::Nuc kU235 = 922350000;
 constexpr cyclus::Nuc kU238 = 922380000;
-}  // namespace
+constexpr double kDefaultReferenceProductAssay = 0.04;
+
+struct FeedComposition {
+  explicit FeedComposition(Material::Ptr material)
+      : assay(cyclus::toolkit::UraniumAssayMass(material)),
+        uranium_fraction(cyclus::toolkit::UraniumQty(material) /
+                         material->quantity()) {}
+
+  bool Usable(double tails_assay) const {
+    return uranium_fraction > 0.0 && assay > tails_assay && assay < 1.0;
+  }
+
+  double assay;
+  double uranium_fraction;
+};
+
+struct Requirements {
+  double feed;
+  double swu;
+};
+
+Requirements RequirementsPerKg(const FeedComposition& feed,
+                               double product_assay, double tails_assay) {
+  double feed_assay = std::min(feed.assay, product_assay);
+  cyclus::toolkit::Assays assays(feed_assay, product_assay, tails_assay);
+  return {cyclus::toolkit::FeedQty(1.0, assays) / feed.uranium_fraction,
+          cyclus::toolkit::SwuRequired(1.0, assays)};
+}
+
+// A capacity constraint consumes only the amounts associated with its offers.
+class OfferRequirements : public cyclus::Converter<Material> {
+ public:
+  void Add(Material::Ptr offer, double per_kg) {
+    requirements_[offer] = per_kg * offer->quantity();
+  }
+
+  double convert(
+      Material::Ptr offer, const cyclus::Arc*,
+      const cyclus::ExchangeTranslationContext<Material>*) const override {
+    auto it = requirements_.find(offer);
+    return it == requirements_.end() ? 0.0 : it->second;
+  }
+
+ private:
+  std::map<Material::Ptr, double> requirements_;
+};
+}  // namespace enrichment_detail
+
+using enrichment_detail::FeedComposition;
+using enrichment_detail::kDefaultReferenceProductAssay;
+using enrichment_detail::kU235;
+using enrichment_detail::kU238;
+using enrichment_detail::OfferRequirements;
+using enrichment_detail::Requirements;
+using enrichment_detail::RequirementsPerKg;
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Enrichment::Enrichment(cyclus::Context* ctx)
@@ -32,19 +86,18 @@ Enrichment::Enrichment(cyclus::Context* ctx)
       unit_cost(cyclus::kDefaultUnitCost),
       unit_cost_mod(cyclus::kDefaultUnitCostMod),
       order_prefs(true),
-      inventory(true) {}
+      reference_product_assay(kDefaultReferenceProductAssay),
+      reference_feed_cost(cyclus::kDefaultUnitCost) {}
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Enrichment::~Enrichment() {}
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 std::string Enrichment::str() {
-  Material::Ptr feed = inventory.empty() ? Material::Ptr() : inventory.Peek();
-  double feed_assay = feed ? cyclus::toolkit::UraniumAssayMass(feed) : 0.0;
   std::stringstream ss;
   ss << cyclus::Facility::str() << " with enrichment facility parameters:"
      << " * SWU capacity: " << SwuCapacity()
-     << " * Tails assay: " << tails_assay << " * Feed assay: " << feed_assay
+     << " * Tails assay: " << tails_assay << " * Feed lots: " << inventory.count()
      << " * Unit cost per SWU: " << unit_cost
      << " * Input cyclus::Commodity: " << feed_commod
      << " * Output cyclus::Commodity: " << product_commod
@@ -114,25 +167,60 @@ Enrichment::GetMatlRequests() {
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+// Compare feed offers by the cost of making the same reference product.
+// Credit each offer for how much more per kg the facility can pay for it
+// before production costs reach the benchmark.
 void Enrichment::AdjustMatlParams(
     cyclus::RequestBidMap<Material>::type& rb_map) {
-  if (!order_prefs) {
+  if (!order_prefs || rb_map.empty()) {
     return;
+  }
+
+  // Keep the benchmark within the facility's permitted product range.
+  const double product_assay = std::min(reference_product_assay, max_enrich);
+  if (!std::isfinite(reference_product_assay) ||
+      reference_product_assay <= tails_assay || reference_product_assay >= 1.0 ||
+      !std::isfinite(reference_feed_cost) || reference_feed_cost < 0.0) {
+    throw cyclus::ValueError(Agent::InformErrorMsg(
+        "requires a finite, nonnegative reference feed cost and a reference "
+        "product assay above the tails assay and below one."));
+  }
+  // Price one kg of benchmark product using the configured feed recipe.
+  const FeedComposition reference_feed(
+      Material::CreateUntracked(1.0, context()->GetRecipe(feed_recipe)));
+  const bool has_benchmark = reference_feed.Usable(tails_assay) &&
+                             product_assay > tails_assay && tails_assay > 0.0;
+  double benchmark_cost = 0.0;
+  if (has_benchmark) {
+    Requirements reference =
+        RequirementsPerKg(reference_feed, product_assay, tails_assay);
+    benchmark_cost =
+        reference.feed * reference_feed_cost + reference.swu * unit_cost;
   }
 
   for (auto& request : rb_map) {
     auto& bids = request.second;
     for (auto bid = bids.begin(); bid != bids.end();) {
-      cyclus::toolkit::MatQuery offer(bid->first->offer());
-      double u235_fraction = offer.mass_frac(kU235);
-      if (u235_fraction == 0.0) {
+      Material::Ptr offer = bid->first->offer();
+      if (offer->quantity() <= 0.0) {
         bid = bids.erase(bid);
-      } else {
-        // Apply a discount of one currency unit per kg per unit of mass
-        // fraction, retaining the supplier cost and request modifier.
-        bid->second -= u235_fraction;
-        ++bid;
+        continue;
       }
+      FeedComposition feed(offer);
+      // Erasing the entry removes unusable feed from the exchange graph.
+      if (!feed.Usable(tails_assay)) {
+        bid = bids.erase(bid);
+        continue;
+      }
+      if (has_benchmark) {
+        Requirements offered = RequirementsPerKg(feed, product_assay, tails_assay);
+        // The benchmark budget left after SWU charges can pay for feed.
+        double break_even =
+            (benchmark_cost - offered.swu * unit_cost) / offered.feed;
+        // The credit changes ArcCost while the supplier's UnitCost carries through.
+        bid->second -= break_even - reference_feed_cost;
+      }
+      ++bid;
     }
   }
 }
@@ -151,16 +239,20 @@ void Enrichment::AcceptMatlTrades(
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+// Quote each product request against each eligible feed lot using the lot's
+// carried feed cost plus its SWU charge per kg of product. Lot capacities
+// prevent double-booking feed, and all product bids share one SWU limit.
+// Offer existing tails at zero cost from a separate portfolio.
 std::set<cyclus::BidPortfolio<Material>::Ptr> Enrichment::GetMatlBids(
     cyclus::CommodMap<Material>::type& out_requests) {
   using cyclus::BidPortfolio;
   using cyclus::CapacityConstraint;
-  using cyclus::Converter;
   using cyclus::Request;
   using cyclus::toolkit::MatVec;
   using cyclus::toolkit::RecordTimeSeries;
 
   std::set<BidPortfolio<Material>::Ptr> ports;
+  product_bids_.clear();
 
   RecordTimeSeries<double>("supply" + tails_commod, this, tails.quantity());
   RecordTimeSeries<double>("supply" + product_commod, this, inventory.quantity());
@@ -191,45 +283,57 @@ std::set<cyclus::BidPortfolio<Material>::Ptr> Enrichment::GetMatlBids(
     ports.insert(tails_port);
   }
 
-  if ((out_requests.count(product_commod) > 0) && (inventory.quantity() > 0)) {
-    BidPortfolio<Material>::Ptr commod_port(new BidPortfolio<Material>());
-    Material::Ptr feed = inventory.Peek();
-    double feed_assay = cyclus::toolkit::UraniumAssayMass(feed);
-    double feed_uranium_fraction =
-        cyclus::toolkit::UraniumQty(feed) / feed->quantity();
-    Converter<Material>::Ptr swu_converter(
-        new SWUConverter(feed_assay, tails_assay));
-    Converter<Material>::Ptr feed_converter(
-        new NatUConverter(feed_assay, tails_assay, feed_uranium_fraction));
+  if (out_requests.count(product_commod) > 0 && !inventory.empty() &&
+      current_swu_capacity > 0.0 && tails_assay > 0.0) {
+    BidPortfolio<Material>::Ptr product_port(new BidPortfolio<Material>());
+    boost::shared_ptr<OfferRequirements> swu_limit(new OfferRequirements());
 
-    std::vector<Request<Material>*>& commod_requests =
-        out_requests[product_commod];
-    std::vector<Request<Material>*>::iterator it;
-    for (it = commod_requests.begin(); it != commod_requests.end(); ++it) {
-      Request<Material>* req = *it;
-      Material::Ptr mat = req->target();
-      double request_enrich = cyclus::toolkit::UraniumAssayMass(mat);
-      if (mat->quantity() > 0.0 && ValidReq(mat) &&
-          ((request_enrich < max_enrich) ||
-           (cyclus::AlmostEq(request_enrich, max_enrich)))) {
-        Material::Ptr offer = Offer_(mat);
-        double feed_cost = feed_converter->convert(offer) * feed->unit_value();
-        double swu_cost = swu_converter->convert(offer) * unit_cost;
-        double bid_cost = (feed_cost + swu_cost) / offer->quantity();
-        commod_port->AddBid(req, offer, this, false, bid_cost);
+    // ResBuf exposes lots through PopN. Restore the separate lots immediately
+    // in their original order, without taking any material from them.
+    MatVec lots = inventory.PopN(inventory.count());
+    inventory.Push(lots);
+    for (const Material::Ptr& lot : lots) {
+      if (lot->quantity() <= cyclus::eps_rsrc()) {
+        continue;
+      }
+      FeedComposition feed(lot);
+      if (!feed.Usable(tails_assay)) {
+        continue;
+      }
+      boost::shared_ptr<OfferRequirements> lot_limit(new OfferRequirements());
+      bool has_offers = false;
+      for (Request<Material>* req : out_requests.at(product_commod)) {
+        Material::Ptr target = req->target();
+        double assay = cyclus::toolkit::UraniumAssayMass(target);
+        if (target->quantity() <= cyclus::eps_rsrc() || assay < feed.assay ||
+            (assay > max_enrich && !cyclus::AlmostEq(assay, max_enrich)) ||
+            !ValidReq(target)) {
+          continue;
+        }
+
+        Requirements needs = RequirementsPerKg(feed, assay, tails_assay);
+        double qty = std::min(target->quantity(), lot->quantity() / needs.feed);
+        if (qty <= cyclus::eps_rsrc()) {
+          continue;
+        }
+        Material::Ptr offer = Offer_(target, qty);
+        double bid_cost = needs.feed * lot->unit_value() + needs.swu * unit_cost;
+        product_port->AddBid(req, offer, this, false, bid_cost);
+        lot_limit->Add(offer, needs.feed);
+        swu_limit->Add(offer, needs.swu);
+        product_bids_.emplace(offer, ProductBid{lot, needs.feed, needs.swu});
+        has_offers = true;
+      }
+      if (has_offers) {
+        product_port->AddConstraint(CapacityConstraint<Material>(
+            lot->quantity(), lot_limit));
       }
     }
-
-    CapacityConstraint<Material> swu(swu_capacity, swu_converter);
-    CapacityConstraint<Material> natu(inventory.quantity(), feed_converter);
-    commod_port->AddConstraint(swu);
-    commod_port->AddConstraint(natu);
-
-    LOG(cyclus::LEV_INFO5, "EnrFac")
-        << prototype() << " adding a swu constraint of " << swu.capacity();
-    LOG(cyclus::LEV_INFO5, "EnrFac")
-        << prototype() << " adding a natu constraint of " << natu.capacity();
-    ports.insert(commod_port);
+    if (!product_bids_.empty()) {
+      product_port->AddConstraint(CapacityConstraint<Material>(
+          current_swu_capacity, swu_limit));
+      ports.insert(product_port);
+    }
   }
   return ports;
 }
@@ -247,44 +351,67 @@ void Enrichment::GetMatlTrades(
     const std::vector<cyclus::Trade<Material> >& trades,
     std::vector<std::pair<cyclus::Trade<Material>,
                           Material::Ptr> >& responses) {
-  using cyclus::Trade;
-
   intra_timestep_swu_ = 0;
   intra_timestep_feed_ = 0;
 
-  std::vector<Trade<Material>>::const_iterator it;
-  for (it = trades.begin(); it != trades.end(); ++it) {
-    double qty = it->amt;
-    std::string commod_type = it->bid->request()->commodity();
-    Material::Ptr response;
-    // Figure out whether material is tails or enriched,
-    // if tails then make transfer of material
-    if (commod_type == tails_commod) {
-      LOG(cyclus::LEV_INFO5, "EnrFac")
-          << prototype() << " just received an order"
-          << " for " << it->amt << " of " << tails_commod;
-      double pop_qty = std::min(qty, tails.quantity());
-      response = tails.Pop(pop_qty, cyclus::eps_rsrc());
-    } else {
-      LOG(cyclus::LEV_INFO5, "EnrFac")
-          << prototype() << " just received an order"
-          << " for " << it->amt << " of " << product_commod;
-      response = Enrich_(it->bid->offer(), qty);
+  // Check all awards before changing inventory. Several of them can use one lot.
+  std::map<Material::Ptr, double> feed_used;
+  double swu_used = 0.0;
+  for (const auto& trade : trades) {
+    if (trade.request->commodity() == tails_commod) {
+      continue;
     }
-    responses.push_back(std::make_pair(*it, response));
+    auto bid = product_bids_.find(trade.bid->offer());
+    if (bid == product_bids_.end()) {
+      throw cyclus::ValueError(Agent::InformErrorMsg(
+          "received a product award without an associated feed lot."));
+    }
+    const ProductBid& quote = bid->second;
+    double& used = feed_used[quote.feed];
+    used += trade.amt * quote.feed_per_kg;
+    if (used > quote.feed->quantity() + cyclus::eps_rsrc()) {
+      throw cyclus::ValueError(Agent::InformErrorMsg(
+          "is being asked to consume more feed than is available in a lot."));
+    }
+    swu_used += trade.amt * quote.swu_per_kg;
+  }
+  if (cyclus::IsNegative(current_swu_capacity - swu_used)) {
+    throw cyclus::ValueError(Agent::InformErrorMsg(
+        "is being asked to provide more than its SWU capacity."));
   }
 
-  if (cyclus::IsNegative(tails.quantity())) {
-    std::stringstream ss;
-    ss << "is being asked to provide more than its current inventory.";
-    throw cyclus::ValueError(Agent::InformErrorMsg(ss.str()));
+  // Extracting directly from a lot would bypass ResBuf's quantity accounting.
+  cyclus::toolkit::MatVec lots;
+  if (!feed_used.empty()) {
+    lots = inventory.PopN(inventory.count());
   }
-  if (cyclus::IsNegative(current_swu_capacity)) {
-    throw cyclus::ValueError("EnrFac " + prototype() +
-                             " is being asked to provide more than" +
-                             " its SWU capacity.");
-  }
+  auto restore_feed = [&]() {
+    lots.erase(std::remove_if(lots.begin(), lots.end(),
+                              [](const Material::Ptr& lot) {
+                                return lot->quantity() <= 0.0;
+                              }),
+               lots.end());
+    inventory.Push(lots);
+    product_bids_.clear();
+  };
 
+  try {
+    for (const auto& trade : trades) {
+      Material::Ptr response;
+      if (trade.request->commodity() == tails_commod) {
+        double qty = std::min(trade.amt, tails.quantity());
+        response = tails.Pop(qty, cyclus::eps_rsrc());
+      } else {
+        Material::Ptr offer = trade.bid->offer();
+        response = Enrich_(offer, trade.amt, product_bids_.at(offer));
+      }
+      responses.push_back(std::make_pair(trade, response));
+    }
+  } catch (...) {
+    restore_feed();
+    throw;
+  }
+  restore_feed();
 }
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 void Enrichment::AddMat_(Material::Ptr mat) {
@@ -337,81 +464,35 @@ Material::Ptr Enrichment::Request_() {
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-Material::Ptr Enrichment::Offer_(Material::Ptr mat) {
+Material::Ptr Enrichment::Offer_(Material::Ptr mat, double qty) {
   cyclus::toolkit::MatQuery q(mat);
   cyclus::CompMap comp;
   comp[kU235] = q.atom_frac(kU235);
   comp[kU238] = q.atom_frac(kU238);
   return Material::CreateUntracked(
-      mat->quantity(), cyclus::Composition::CreateFromAtom(comp));
+      qty, cyclus::Composition::CreateFromAtom(comp));
 }
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-Material::Ptr Enrichment::Enrich_(Material::Ptr mat,
-                                          double qty) {
-  using cyclus::toolkit::Assays;
-  using cyclus::toolkit::UraniumAssayMass;
-  using cyclus::toolkit::SwuRequired;
-  using cyclus::toolkit::TailsQty;
-
-  if (inventory.empty()) {
-    throw cyclus::ValueError(Agent::InformErrorMsg("has no feed inventory."));
+Material::Ptr Enrichment::Enrich_(Material::Ptr mat, double qty,
+                                   const ProductBid& bid) {
+  double feed_req = std::min(qty * bid.feed_per_kg, bid.feed->quantity());
+  double swu_req = qty * bid.swu_per_kg;
+  Material::Ptr consumed = bid.feed->ExtractQty(feed_req);
+  Material::Ptr response = consumed->ExtractComp(qty, mat->comp());
+  // Product pricing includes the full value of the feed and SWU.
+  if (consumed->quantity() > 0.0) {
+    consumed->unit_value(0.0);
+    tails.Push(consumed);
   }
-  Material::Ptr feed = inventory.Peek();
-  double feed_assay = UraniumAssayMass(feed);
-  double product_assay = UraniumAssayMass(mat);
-  double feed_uranium_fraction =
-      cyclus::toolkit::UraniumQty(feed) / feed->quantity();
-  Assays assays(feed_assay, product_assay, tails_assay);
-  double swu_req = SwuRequired(qty, assays);
-  NatUConverter feed_converter(feed_assay, tails_assay, feed_uranium_fraction);
-  double feed_req = feed_converter.RequiredFeed(qty, product_assay);
-
-  // pop amount from inventory and blob it into one material
-  Material::Ptr r;
-  try {
-    // required so popping doesn't take out too much
-    if (cyclus::AlmostEq(feed_req, inventory.quantity())) {
-      r = cyclus::toolkit::Squash(inventory.PopN(inventory.count()));
-    } else {
-      r = inventory.Pop(feed_req, cyclus::eps_rsrc());
-    }
-  } catch (cyclus::Error& e) {
-    std::stringstream ss;
-    ss << " tried to remove " << feed_req << " from its inventory of size "
-       << inventory.quantity();
-    throw cyclus::ValueError(Agent::InformErrorMsg(ss.str()));
-  }
-
-  // "enrich" it, but pull out the composition and quantity we require from the
-  // blob
-  cyclus::Composition::Ptr comp = mat->comp();
-  Material::Ptr response = r->ExtractComp(qty, comp);
-  // Allocate the full cost of the feed and SWU to the product bid.
-  r->unit_value(0.0);
-  tails.Push(r);
 
   current_swu_capacity -= swu_req;
-
   intra_timestep_swu_ += swu_req;
   intra_timestep_feed_ += feed_req;
   RecordEnrichment_(feed_req, swu_req);
 
-  LOG(cyclus::LEV_INFO5, "EnrFac") << prototype()
-                                   << " has performed an enrichment: ";
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Feed Qty: " << feed_req;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Feed Assay: "
-                                   << assays.Feed() * 100;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Product Qty: " << qty;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Product Assay: "
-                                   << assays.Product() * 100;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Tails Qty: "
-                                   << TailsQty(qty, assays);
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Tails Assay: "
-                                   << assays.Tails() * 100;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * SWU: " << swu_req;
-  LOG(cyclus::LEV_INFO5, "EnrFac") << "   * Current SWU capacity: "
-                                   << current_swu_capacity;
-
+  LOG(cyclus::LEV_INFO5, "EnrFac") << prototype() << " enriched " << qty
+                                   << " kg using " << feed_req << " kg of feed"
+                                   << " and " << swu_req << " SWU.";
   return response;
 }
 

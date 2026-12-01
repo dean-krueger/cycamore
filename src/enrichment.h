@@ -1,6 +1,7 @@
 #ifndef CYCAMORE_SRC_ENRICHMENT_H_
 #define CYCAMORE_SRC_ENRICHMENT_H_
 
+#include <map>
 #include <string>
 
 #include "cyclus.h"
@@ -93,10 +94,10 @@ class NatUConverter : public cyclus::Converter<cyclus::Material> {
 ///  The Enrichment facility requests an input commodity and associated recipe
 ///  whose quantity is its remaining inventory capacity.  All facilities
 ///  trading the same input commodity (even with different recipes) will
-///  offer materials for trade. When feed ranking is enabled, offers with
-///  no U235 are removed from the exchange and higher U235 mass fractions
-///  lower the arc cost. Any material components other than U235 and U238
-///  are sent to the tails buffer.
+///  offer materials for trade. When feed ranking is enabled, usable offers
+///  receive an arc-cost adjustment based on their break-even feed price.
+///  Feed lots are stored separately and compete to fill product requests.
+///  Material components other than U235 and U238 go to the tails buffer.
 ///
 ///  The Enrichment facility will bid on any request for its output commodity
 ///  up to the maximum allowed enrichment (if not specified, default is 100%)
@@ -130,9 +131,9 @@ class Enrichment
   "recipe whose quantity is its remaining inventory capacity.  All " \
   "facilities trading the same input commodity (even with different " \
   "recipes) will offer materials for trade. When feed ranking is enabled, " \
-  "offers with no U235 are removed from the exchange and higher U235 mass " \
-  "fractions lower the arc cost. Material components other than U235 and " \
-  "U238 are sent to the tails buffer." \
+  "usable offers receive an arc-cost adjustment based on their break-even " \
+  "feed price. Feed lots are stored separately and compete to fill product " \
+  "requests. Material components other than U235 and U238 are sent to tails." \
   "\n\n"								\
   "The Enrichment facility will bid on any request for its output commodity "\
   "up to the maximum allowed enrichment (if not specified, default is 100%) "\
@@ -190,8 +191,7 @@ class Enrichment
   virtual std::set<cyclus::RequestPortfolio<cyclus::Material>::Ptr>
       GetMatlRequests();
 
-  /// @brief When feed ranking is enabled, lower the arc cost for offers
-  /// with more U-235 and remove offers that contain no U-235.
+  /// @brief Apply the break-even feed credit when feed ranking is enabled.
   virtual void AdjustMatlParams(
     cyclus::RequestBidMap<cyclus::Material>::type& rb_map);
 
@@ -255,13 +255,17 @@ class Enrichment
 
   ///  @brief Generates a material offer for a given request. The response
   ///  composition will be comprised only of U235 and U238 at their relative
-  ///  ratio in the requested material. The response quantity will be the
-  ///  same as the requested commodity.
-  ///
-  ///  @param req the requested material being responded to
-  cyclus::Material::Ptr Offer_(cyclus::Material::Ptr req);
+  ///  ratio in the requested material.
+  cyclus::Material::Ptr Offer_(cyclus::Material::Ptr req, double qty);
 
-  cyclus::Material::Ptr Enrich_(cyclus::Material::Ptr mat, double qty);
+  struct ProductBid {
+    cyclus::Material::Ptr feed;
+    double feed_per_kg;
+    double swu_per_kg;
+  };
+
+  cyclus::Material::Ptr Enrich_(cyclus::Material::Ptr mat, double qty,
+                                const ProductBid& bid);
 
   ///  @brief records and enrichment with the cyclus::Recorder
   void RecordEnrichment_(double natural_u, double swu);
@@ -376,12 +380,36 @@ class Enrichment
   #pragma cyclus var { \
     "default": 1,		       \
     "userlevel": 10,							\
-    "tooltip": "Rank Material Requests by U235 Content",		\
-    "uilabel": "Prefer feed with higher U235 content", \
-    "doc": "Remove offers with no U235 and lower the feed arc cost by " \
-           "one currency unit per kg times the offered U235 mass fraction." \
+    "tooltip": "Rank feed bids by modeled production value", \
+    "uilabel": "Apply feed valuation", \
+    "doc": "Exclude unusable feed and adjust usable offers' arc costs by " \
+           "their break-even feed price relative to the reference feed cost." \
   }
   bool order_prefs;
+
+  #pragma cyclus var { \
+    "default": 0.04, \
+    "uilabel": "Reference Product Assay", \
+    "doc": "U235 mass fraction used to value feed offers. The benchmark is " \
+           "capped at max_enrich. Feed already at or above the benchmark " \
+           "receives the value of feed at the benchmark assay.", \
+    "uitype": "range", \
+    "range": [0.0, 1.0], \
+  }
+  double reference_product_assay;
+
+  #pragma cyclus var { \
+    "default": 1.0, \
+    "uilabel": "Reference Feed Cost", \
+    "doc": "Benchmark price per kg of material with the configured " \
+           "feed_recipe. Use the unit_cost of a modeled reference supplier " \
+           "or an assumed price for the same feed commodity and mass basis. " \
+           "This input defaults to 1.0 and is fixed throughout the simulation.", \
+    "units": "Unit of Currency/kg", \
+    "uitype": "range", \
+    "range": [0.0, CY_LARGE_DOUBLE], \
+  }
+  double reference_feed_cost;
 
   #pragma cyclus var {						       \
     "default": CY_LARGE_DOUBLE,						       \
@@ -396,9 +424,11 @@ class Enrichment
 
   double current_swu_capacity;
 
-  // Feed is blended on receipt so bids and fulfillment use the same blend.
+  // Keep feed lots separate so each product bid can draw from its own lot.
   #pragma cyclus var { 'capacity': 'max_feed_inventory' }
   cyclus::toolkit::ResBuf<cyclus::Material> inventory;
+  // Quotes are rebuilt for each exchange and used only to fulfill its awards.
+  std::map<cyclus::Material::Ptr, ProductBid> product_bids_;
   #pragma cyclus var {}
   cyclus::toolkit::ResBuf<cyclus::Material> tails;  // depleted u
 

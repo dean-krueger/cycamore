@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <sstream>
+
+#include <boost/make_shared.hpp>
 
 #include "facility_tests.h"
 #include "toolkit/mat_query.h"
@@ -517,7 +520,8 @@ void EnrichmentTest::InitParameters() {
   ctx->AddRecipe(feed_recipe, recipe);
 
   tails_assay = 0.002;
-  swu_capacity = 100; //**
+  swu_capacity = 100;
+  max_enrich = 1.0;
   inv_size = 5;
 
   reserves = 105.5;
@@ -555,13 +559,25 @@ Material::Ptr EnrichmentTest::DoRequest() {
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Material::Ptr
 EnrichmentTest::DoOffer(Material::Ptr mat) {
-  return src_facility->Offer_(mat);
+  return src_facility->Offer_(mat, mat->quantity());
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Material::Ptr
 EnrichmentTest::DoEnrich(Material::Ptr mat, double qty) {
-  return src_facility->Enrich_(mat, qty);
+  auto request_port = boost::make_shared<cyclus::RequestPortfolio<Material>>();
+  auto* req = request_port->AddRequest(mat, trader, product_commod);
+  cyclus::CommodMap<Material>::type requests;
+  requests[product_commod].push_back(req);
+  auto ports = src_facility->GetMatlBids(requests);
+  if (ports.empty()) {
+    throw cyclus::ValueError("no enrichment bid for test request");
+  }
+  auto* bid = *(*ports.begin())->bids().begin();
+  std::vector<cyclus::Trade<Material>> trades(1, {req, bid, qty});
+  std::vector<std::pair<cyclus::Trade<Material>, Material::Ptr>> responses;
+  src_facility->GetMatlTrades(trades, responses);
+  return responses.front().second;
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -647,10 +663,7 @@ TEST_F(EnrichmentTest, ValidReq) {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 TEST_F(EnrichmentTest, Enrich) {
-  // this test asks the facility to enrich a material that results in an amount
-  // of natural uranium required that is exactly its inventory level. that
-  // inventory will be comprised of two materials to test the manifest/absorb
-  // strategy employed in Enrich_.
+  // Fill a request that consumes exactly one feed lot.
   using cyclus::toolkit::MatQuery;
   using cyclus::Composition;
   using cyclus::toolkit::Assays;
@@ -675,17 +688,16 @@ TEST_F(EnrichmentTest, Enrich) {
   double swu_cap = swu_req * 5;
   src_facility->SwuCapacity(swu_cap);
   src_facility->SetMaxInventorySize(natu_req);
-  DoAddMat(GetMat(natu_req / 2));
-  DoAddMat(GetMat(natu_req / 2));
+  DoAddMat(GetMat(natu_req));
 
   Material::Ptr response;
-  EXPECT_NO_THROW(response = DoEnrich(target, qty));
+  ASSERT_NO_THROW(response = DoEnrich(target, qty));
   EXPECT_DOUBLE_EQ(src_facility->Tails().quantity(), tails_qty);
 
   MatQuery q(response);
   EXPECT_EQ(response->quantity(), qty);
-  EXPECT_EQ(q.mass_frac(kU235), product_assay);
-  EXPECT_EQ(q.mass_frac(kU238), 1 - product_assay);
+  EXPECT_DOUBLE_EQ(product_assay, q.mass_frac(kU235));
+  EXPECT_DOUBLE_EQ(1 - product_assay, q.mass_frac(kU238));
 
   // test too much natu request
   DoAddMat(GetMat(natu_req - 1));
@@ -694,15 +706,10 @@ TEST_F(EnrichmentTest, Enrich) {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 TEST_F(EnrichmentTest, Response) {
-  // this test asks the facility to respond to multiple requests for enriched
-  // uranium. two requests are provided, whose total equals the swu capacity of
-  // the facility while not exceeding its inventory capacity (that's taken care
-  // of in the Enrich tests).
-  //
-  // note that response quantity and quality need not be tested, because they
-  // are covered by the Enrich and RequestEnrich tests
-  using cyclus::Bid;
-  using cyclus::Request;
+  // Exercise fulfillment directly with two feed lots of identical composition
+  // and different carried prices. The cheaper lot sits behind the expensive
+  // one. Both partial awards use its quote and must draw from that same lot,
+  // leaving the expensive lot intact for a later exchange.
   using cyclus::Trade;
   using cyclus::toolkit::Assays;
   using cyclus::toolkit::FeedQty;
@@ -732,36 +739,47 @@ TEST_F(EnrichmentTest, Response) {
   src_facility->SetMaxInventorySize(natu_req * 4);  // not capacitated by nat
   src_facility->SwuCapacity(swu_req);  // swu capacitated
 
-  src_facility->GetMatlTrades(trades, responses);
+  Material::Ptr front_lot = GetMat(natu_req);
+  front_lot->unit_value(5.0);
+  DoAddMat(front_lot);
+  Material::Ptr selected_lot = GetMat(natu_req);
+  DoAddMat(selected_lot);
 
-  // set up state
-  DoAddMat(GetMat(natu_req * 2));
+  auto request_port = boost::make_shared<cyclus::RequestPortfolio<Material>>();
+  auto* req = request_port->AddRequest(target, trader, product_commod);
+  cyclus::CommodMap<Material>::type requests;
+  requests[product_commod].push_back(req);
+  auto ports = src_facility->GetMatlBids(requests);
+  ASSERT_EQ(1, ports.size());
+  const auto& bids = (*ports.begin())->bids();
+  ASSERT_EQ(2, bids.size());
+  // Select the cheaper quote explicitly to isolate fulfillment from solving.
+  auto cheapest = std::min_element(
+      bids.begin(), bids.end(), [](const auto* a, const auto* b) {
+        return a->unit_cost() < b->unit_cost();
+      });
+  trades.assign(2, Trade<Material>(req, *cheapest, trade_qty));
 
-  src_facility->GetMatlTrades(trades, responses);
-
-  Request<Material>* req =
-      Request<Material>::Create(target, trader, product_commod);
-  Bid<Material>* bid = Bid<Material>::Create(req, target, src_facility);
-  Trade<Material> trade(req, bid, trade_qty);
-  trades.push_back(trade);
-
-  // 2 trades, SWU = SWU cap
-    ASSERT_GT(src_facility->SwuCapacity() - 2 * swu_req / 3,
-              -1 * cyclus::eps());
-  trades.push_back(trade);
-  responses.clear();
-  EXPECT_NO_THROW(src_facility->GetMatlTrades(trades, responses));
-  EXPECT_EQ(responses.size(), 2);
+  ASSERT_NO_THROW(src_facility->GetMatlTrades(trades, responses));
+  ASSERT_EQ(2, responses.size());
+  EXPECT_DOUBLE_EQ(natu_req, front_lot->quantity());
+  EXPECT_NEAR(natu_req - FeedQty(2 * trade_qty, assays),
+              selected_lot->quantity(), cyclus::eps());
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 TEST_F(EnrichmentTest, CostFlow) {
+  // Follow one purchased lot through three exchanges. Buy diluted feed in
+  // the first, use it to partially fill a product order in the second, and
+  // sell the resulting tails in the third. Check that the product price
+  // recovers the supplier's price for all the feed consumed plus the SWU
+  // charge, that the feed request modifier affects only the inbound arc,
+  // and that the cost allocation leaves tails at zero.
   const double feed_assay = 0.007;
   const double product_assay = 0.04;
   const double tails_assay = 0.003;
   const double feed_uranium_fraction = 0.5;
   const double feed_quantity = 20.0;
-  const double initial_feed_quantity = 8.0;
   const double unit_cost = 3.0;
   const double unit_cost_mod = 0.25;
   const double requested_product_quantity = 5.0;
@@ -772,11 +790,11 @@ TEST_F(EnrichmentTest, CostFlow) {
          << "<product_commod>product</product_commod>"
          << "<tails_commod>tails</tails_commod>"
          << "<tails_assay>" << tails_assay << "</tails_assay>"
-         << "<initial_feed>" << initial_feed_quantity << "</initial_feed>"
          << "<max_feed_inventory>" << feed_quantity << "</max_feed_inventory>"
          << "<unit_cost>" << unit_cost << "</unit_cost>"
          << "<unit_cost_mod>" << unit_cost_mod << "</unit_cost_mod>";
   cyclus::MockSim sim(cyclus::AgentSpec(":cycamore:Enrichment"), config.str(), 3);
+  // Dilution makes the mass paid for differ from the uranium mass consumed.
   CompMap feed;
   feed[kU235] = feed_assay * feed_uranium_fraction;
   feed[kU238] = (1.0 - feed_assay) * feed_uranium_fraction;
@@ -804,32 +822,32 @@ TEST_F(EnrichmentTest, CostFlow) {
   double feed_unit_value = incoming.GetVal<double>("UnitCost");
   EXPECT_DOUBLE_EQ(cyclus::kDefaultUnitCost, feed_unit_value);
   Material::Ptr purchased = sim.GetMaterial(incoming.GetVal<int>("ResourceId"));
-  EXPECT_DOUBLE_EQ(feed_quantity - initial_feed_quantity, purchased->quantity());
+  EXPECT_DOUBLE_EQ(feed_quantity, purchased->quantity());
+  // This lot matches the reference feed, so its valuation credit is zero.
   EXPECT_DOUBLE_EQ(unit_cost_mod, incoming.GetVal<double>("UnitCostMod"));
-  EXPECT_NEAR(feed_unit_value + unit_cost_mod -
-                  feed_assay * feed_uranium_fraction,
+  EXPECT_NEAR(feed_unit_value + unit_cost_mod,
               incoming.GetVal<double>("ArcCost"), cyclus::eps());
 
   cyclus::toolkit::Assays assays(feed_assay, product_assay, tails_assay);
+  // Convert uranium-only feed requirements to total purchased material mass.
   double feed_per_kg =
       cyclus::toolkit::FeedQty(1.0, assays) / feed_uranium_fraction;
   double swu_per_kg = cyclus::toolkit::SwuRequired(1.0, assays);
-  // Initial inventory was created without a purchase cost.
-  double blended_feed_value =
-      purchased->quantity() * feed_unit_value / feed_quantity;
   double expected_unit_cost =
-      feed_per_kg * blended_feed_value + swu_per_kg * unit_cost;
+      feed_per_kg * feed_unit_value + swu_per_kg * unit_cost;
 
   conds[0] = Cond("Commodity", "==", std::string("product"));
   QueryResult product = sim.db().Query("Transactions", &conds);
   ASSERT_EQ(1, product.rows.size());
   Material::Ptr delivered = sim.GetMaterial(product.GetVal<int>("ResourceId"));
+  // The available feed limits the fill, and the quote is per kg delivered.
   EXPECT_NEAR(feed_quantity / feed_per_kg, delivered->quantity(), cyclus::eps());
   EXPECT_NEAR(expected_unit_cost, product.GetVal<double>("UnitCost"),
               cyclus::eps());
   EXPECT_NEAR(expected_unit_cost, product.GetVal<double>("ArcCost"),
               cyclus::eps());
 
+  // Recorded feed and SWU reflect the award rather than the original request.
   QueryResult work = sim.db().Query("Enrichments", NULL);
   ASSERT_EQ(1, work.rows.size());
   EXPECT_NEAR(feed_quantity, work.GetVal<double>("Natural_Uranium"),
@@ -842,6 +860,166 @@ TEST_F(EnrichmentTest, CostFlow) {
   ASSERT_EQ(1, tails.rows.size());
   EXPECT_DOUBLE_EQ(0.0, tails.GetVal<double>("UnitCost"));
   EXPECT_DOUBLE_EQ(0.0, tails.GetVal<double>("ArcCost"));
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+TEST_F(EnrichmentTest, FeedBreakEvenCredit) {
+  // Compare a reference offer with two offers of the same richer feed.
+  // Both richer offers command a premium over the reference price. One
+  // premium is small enough to recover through lower feed and SWU use,
+  // while the other exceeds those savings. The arc costs should reflect
+  // that difference and preserve the supplier prices and request modifier.
+  using cyclus::toolkit::Assays;
+  using cyclus::toolkit::FeedQty;
+  using cyclus::toolkit::SwuRequired;
+
+  const double benchmark_product_assay = 0.04;
+  const double richer_feed_assay = 0.01;
+  const double benchmark_price = cyclus::kDefaultUnitCost;
+  const double operating_cost = cyclus::kDefaultUnitCost;
+  const double request_mod = 0.25;
+  const double price_step = 0.1;
+
+  Assays benchmark(feed_assay, benchmark_product_assay, tails_assay);
+  Assays richer(richer_feed_assay, benchmark_product_assay, tails_assay);
+  double benchmark_cost = FeedQty(1.0, benchmark) * benchmark_price +
+                          SwuRequired(1.0, benchmark) * operating_cost;
+  // Solve for the price that makes one kg of reference product cost the same.
+  double break_even =
+      (benchmark_cost - SwuRequired(1.0, richer) * operating_cost) /
+      FeedQty(1.0, richer);
+  ASSERT_GT(break_even - price_step, benchmark_price);
+
+  auto request_port = boost::make_shared<cyclus::RequestPortfolio<Material>>();
+  auto* req = request_port->AddRequest(GetMat(1.0), src_facility, feed_commod,
+                                       request_mod);
+  auto bid_port = boost::make_shared<cyclus::BidPortfolio<Material>>();
+  auto* reference = bid_port->AddBid(req, GetMat(1.0), trader, false,
+                                     benchmark_price);
+  auto* better_deal = bid_port->AddBid(
+      req, Material::CreateUntracked(1.0, c_natu2()), trader, false,
+      break_even - price_step);
+  auto* worse_deal = bid_port->AddBid(
+      req, Material::CreateUntracked(1.0, c_natu2()), trader, false,
+      break_even + price_step);
+
+  // Seed the arc costs the way the DRE does before invoking the adjustment.
+  cyclus::RequestBidMap<Material>::type arcs;
+  for (auto* bid : {reference, better_deal, worse_deal}) {
+    arcs[req][bid] = bid->unit_cost() + req->unit_cost_mod();
+  }
+  src_facility->AdjustMatlParams(arcs);
+
+  double reference_arc = benchmark_price + request_mod;
+  EXPECT_NEAR(reference_arc, arcs.at(req).at(reference), cyclus::eps());
+  EXPECT_NEAR(reference_arc - price_step, arcs.at(req).at(better_deal),
+              cyclus::eps());
+  EXPECT_NEAR(reference_arc + price_step, arcs.at(req).at(worse_deal),
+              cyclus::eps());
+  // Arc ranking preserves the underlying purchase prices and modifier.
+  EXPECT_DOUBLE_EQ(break_even - price_step, better_deal->unit_cost());
+  EXPECT_DOUBLE_EQ(break_even + price_step, worse_deal->unit_cost());
+  EXPECT_DOUBLE_EQ(request_mod, req->unit_cost_mod());
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+TEST_F(EnrichmentTest, ExhaustedLotGreedy) {
+  // Exercise the greedy solver with two buyers competing for the same two
+  // lots. The cheaper lot can cover only part of the first buyer's order,
+  // so that order also draws from the second lot. The second buyer can then
+  // receive only the remaining output from the second lot. This exercises
+  // the second lot's shared capacity after the cheaper lot is exhausted.
+  using cyclus::toolkit::Assays;
+  using cyclus::toolkit::FeedQty;
+  using cyclus::toolkit::SwuRequired;
+
+  const double first_feed_assay = 0.007;
+  const double second_feed_assay = 0.01;
+  const double product_assay = 0.04;
+  const double tails_assay = 0.003;
+  const double first_lot_mass = 10.0;
+  const double second_lot_mass = 12.0;
+  const double operating_cost = 0.1;
+  const double demand_per_sink = 2.0;
+  const int exchange_time = 1;
+
+  std::stringstream config;
+  config << "<feed_commod>feed</feed_commod>"
+         << "<feed_recipe>first_lot</feed_recipe>"
+         << "<product_commod>product</product_commod>"
+         << "<tails_commod>tails</tails_commod>"
+         << "<tails_assay>" << tails_assay << "</tails_assay>"
+         << "<initial_feed>" << first_lot_mass << "</initial_feed>"
+         << "<max_feed_inventory>" << first_lot_mass + second_lot_mass
+         << "</max_feed_inventory>"
+         << "<unit_cost>" << operating_cost << "</unit_cost>";
+  cyclus::MockSim sim(cyclus::AgentSpec(":cycamore:Enrichment"), config.str(), 2);
+  sim.AddRecipe("first_lot", c_natu1());
+  sim.AddRecipe("second_lot", c_natu2());
+  sim.AddRecipe("leu", c_leu());
+  sim.AddSource("feed")
+      .recipe("second_lot")
+      .capacity(second_lot_mass)
+      .lifetime(1)
+      .Finalize();
+  // Start both buyers after the second lot arrives so they share one solve.
+  for (int i = 0; i < 2; ++i) {
+    sim.AddSink("product").recipe("leu").capacity(demand_per_sink)
+        .start(exchange_time).Finalize();
+  }
+  ASSERT_NO_THROW(sim.Run());
+
+  Assays first(first_feed_assay, product_assay, tails_assay);
+  Assays second(second_feed_assay, product_assay, tails_assay);
+  // The initial lot carries zero feed cost, making its product quote cheaper.
+  double first_price = SwuRequired(1.0, first) * operating_cost;
+  double second_price = SwuRequired(1.0, second) * operating_cost +
+                        FeedQty(1.0, second) * cyclus::kDefaultUnitCost;
+  ASSERT_LT(first_price, second_price);
+  double first_capacity = first_lot_mass / FeedQty(1.0, first);
+  double second_capacity = second_lot_mass / FeedQty(1.0, second);
+  // The first buyer must use both lots, and the second must be partially filled.
+  ASSERT_LT(first_capacity, demand_per_sink);
+  ASSERT_GT(first_capacity + second_capacity, demand_per_sink);
+  ASSERT_LT(first_capacity + second_capacity, 2 * demand_per_sink);
+
+  std::vector<Cond> conds(1, Cond("Commodity", "==", std::string("product")));
+  QueryResult product = sim.db().Query("Transactions", &conds);
+  // The recorded bid price identifies which lot backed each delivery.
+  double first_product = 0.0;
+  double second_product = 0.0;
+  std::map<int, double> delivered;
+  for (std::size_t i = 0; i < product.rows.size(); ++i) {
+    EXPECT_EQ(exchange_time, product.GetVal<int>("Time", i));
+    double unit_cost = product.GetVal<double>("UnitCost", i);
+    double qty = sim.GetMaterial(product.GetVal<int>("ResourceId", i))->quantity();
+    delivered[product.GetVal<int>("ReceiverId", i)] += qty;
+    if (cyclus::AlmostEq(unit_cost, first_price)) {
+      first_product += qty;
+    } else {
+      EXPECT_NEAR(second_price, unit_cost, cyclus::eps());
+      second_product += qty;
+    }
+  }
+  EXPECT_EQ(2, delivered.size());
+  for (const auto& sink : delivered) {
+    EXPECT_LE(sink.second, demand_per_sink + cyclus::eps());
+  }
+  EXPECT_NEAR(first_capacity, first_product, cyclus::eps());
+  EXPECT_NEAR(second_capacity, second_product, cyclus::eps());
+
+  // Check aggregate material and work against the lots used in the exchange.
+  QueryResult work = sim.db().Query("Enrichments", NULL);
+  double used_feed = 0.0;
+  double used_swu = 0.0;
+  for (std::size_t i = 0; i < work.rows.size(); ++i) {
+    used_feed += work.GetVal<double>("Natural_Uranium", i);
+    used_swu += work.GetVal<double>("SWU", i);
+  }
+  EXPECT_NEAR(first_lot_mass + second_lot_mass, used_feed, cyclus::eps());
+  EXPECT_NEAR(SwuRequired(first_product, first) +
+                  SwuRequired(second_product, second),
+              used_swu, cyclus::eps());
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
